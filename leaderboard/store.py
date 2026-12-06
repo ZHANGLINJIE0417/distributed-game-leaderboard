@@ -56,7 +56,7 @@ class Store:
         with self.db:
             return [score for score in scores if self._insert(score)]
 
-    def claim(self, player, offer, expected, request):
+    def claim(self, player, offer, expected, request, *, compare_version=True):
         self.db.execute("BEGIN IMMEDIATE")
         with self.db:
             receipt = self.db.execute(
@@ -67,10 +67,12 @@ class Store:
                     return {"status": "ID_CONFLICT"}, None
                 return {"status": receipt[3], "version": receipt[4], "replayed": True}, None
             self.db.execute("INSERT OR IGNORE INTO bonus VALUES (?, ?, 0)", (player, offer))
-            update = self.db.execute(
-                """UPDATE bonus SET version=version+1
-                   WHERE player=? AND offer=? AND version=?""",
-                (player, offer, expected),)
+            statement = "UPDATE bonus SET version=version+1 WHERE player=? AND offer=?"
+            parameters = (player, offer)
+            if compare_version:
+                statement += " AND version=?"
+                parameters += (expected,)
+            update = self.db.execute(statement, parameters)
             version = self.db.execute(
                 "SELECT version FROM bonus WHERE player=? AND offer=?", (player, offer),).fetchone()[0]
             score = None
@@ -86,6 +88,10 @@ class Store:
 
     def ids(self):
         return frozenset(row[0] for row in self.db.execute("SELECT id FROM events"))
+
+    def events(self):
+        rows = self.db.execute("SELECT player, nonce, points, kind FROM events ORDER BY id")
+        return tuple(Score(*row) for row in rows)
 
     def missing(self, known, limit):
         rows = self.db.execute("SELECT id, player, nonce, points, kind FROM events ORDER BY id")

@@ -27,13 +27,27 @@ def seed(cluster, *events):
     converge(cluster, *BASE)
 
 
+def trace_row(cluster, event, **fields):
+    return next(row for row in cluster.sim.trace if row["event"] == event
+                and all(row.get(key) == value for key, value in fields.items()))
+
+
 def stale(cluster):
     seed(cluster, Score("Lin", "lin-1", 90), Score("Qiao", "qiao-1", 100))
+    if cluster.read_quorum == 2:
+        cluster.repair_enabled = False
     cluster.sim.fault_rules.append(
-        lambda m: {"R2": [60], "R3": [40]}.get(m.target) if m.kind == "push" else None)
+        lambda m: {"R2": [160 if cluster.read_quorum == 2 else 60], "R3": [40]}.get(m.target)
+        if m.kind == "push" else None)
     ack, = complete(cluster, cluster.score(Score("Lin", "lin-2", 30), "R1"))
-    assert ack["durable_at_reply"] == ["R1"]
+    assert ack["status"] == "OK"
+    confirmed = trace_row(cluster, "write_quorum_met", request="lin-2")
+    assert len(confirmed["replicas"]) == cluster.write_quorum
+    assert cluster.nodes["R2"].top() == [("Qiao", 100), ("Lin", 90)]
     old, = rankings(cluster, "R2")
+    if cluster.read_quorum == 2:
+        assert old == [("Lin", 120), ("Qiao", 100)]
+        return "R2 本地仍以 Qiao 100 为榜首。两副本读合并后返回 Lin 120。"
     assert old == [("Qiao", 100), ("Lin", 90)]
     converge(cluster, *BASE)
     new, = rankings(cluster, "R2")
@@ -59,19 +73,66 @@ def partition(cluster):
     first = cluster.score(Score("Lin", "west", 20), "R1")
     second = cluster.score(Score("Lin", "east", 35), "R2")
     blocked_cas = cluster.claim("R2", "Lin", "day-1", 0, "blocked")
+    west_status = "OK" if cluster.write_quorum == 1 else "TIMEOUT"
     assert [item["status"] for item in complete(cluster, first, second, blocked_cas)] == [
-        "OK", "OK", "TIMEOUT"]
+        west_status, "OK", "TIMEOUT"]
     assert {row["kind"] for row in cluster.sim.trace if row["event"] == "link_drop"} >= {
         "push", "cas"}
     east_copies = [row["event"] for row in cluster.sim.trace if row.get("node") == "R3"
                    and row.get("points") == 35 and row.get("source") == "R2"]
     assert east_copies == ["persist", "dedup", "dedup"]
-    left, right = rankings(cluster, "R1", "R2")
-    assert (left, right) == ([("Lin", 20)], [("Lin", 35)])
+    left, right = complete(cluster, cluster.read("R1"), cluster.read("R2"))
+    if cluster.read_quorum == 2:
+        assert left["status"] == "TIMEOUT"
+        assert right["ranking"] == [("Lin", 35)]
+    else:
+        assert (left["ranking"], right["ranking"]) == ([("Lin", 20)], [("Lin", 35)])
     cluster.sim.heal()
     converge(cluster, *BASE)
     assert rankings(cluster, *BASE) == [[("Lin", 55)]] * 3
-    return "双向隔离时两区计入 20、35，区内三发只算一次；跨区 CAS 超时，愈合后三份均为 55。"
+    return (f"分区期间 R1 写入 {west_status}，R2 写入 OK。区内三发只计一次，"
+            "跨区 CAS 超时。网络恢复后榜单均为 55。")
+
+
+def quorum_partition(cluster):
+    summary = partition(cluster)
+    quorum = cluster.write_quorum
+    right = trace_row(cluster, "read_quorum_met", node="R2", replicas=["R2", "R3"])
+    if quorum == 1:
+        west = trace_row(cluster, "write_quorum_met", request="west")
+        assert set(west["replicas"]).isdisjoint(right["replicas"])
+        separation = (f"seq {west['seq']} / {right['seq']}，写集合 R1 与读集合 R2/R3 完全错开")
+    else:
+        west = trace_row(cluster, "client_timeout", request="west")
+        east = trace_row(cluster, "write_quorum_met", request="east", replicas=["R2", "R3"])
+        assert not any(row["event"] == "write_quorum_met" and row.get("request") == "west"
+                       for row in cluster.sim.trace)
+        separation = (f"seq {west['seq']} / {east['seq']} / {right['seq']}，"
+                      "R1 单点写超时，R2/R3 完成写入及合并读取")
+
+    # The same delays are used for both thresholds. R1's disk fails after the
+    # client sees OK. A subsequent partition drops any copy still in flight.
+    event = Score("Lin", "disk-loss-write", 10)
+    cluster.sim.fault_rules.append(
+        lambda m: {"R2": [50], "R3": [150]}.get(m.target)
+        if m.kind == "push" and event in m.data["events"] else None)
+    ack, = complete(cluster, cluster.score(event, "R1"))
+    assert ack["status"] == "OK"
+    written = trace_row(cluster, "write_quorum_met", request=event.nonce)
+    assert written["replicas"] == list(BASE[:quorum])
+    cluster.sim.partition({"R1"}, {"R2", "R3"})
+    cluster.nodes["R1"].lose_disk()
+    loss = trace_row(cluster, "disk_loss", node="R1")
+    remaining = 55 if quorum == 1 else 65
+    assert rankings(cluster, "R2")[0] == [("Lin", remaining)]
+    cluster.sim.run(200)
+    cluster.nodes["R1"].start()
+    cluster.sim.heal()
+    converge(cluster, *BASE)
+    assert rankings(cluster, *BASE) == [[("Lin", remaining)]] * 3
+    assert (event.event_id in cluster.nodes["R1"].store.ids()) == (quorum == 2)
+    return (f"{summary}{separation}。加 10 分确认 seq {written['seq']}，R1 丢盘 "
+            f"seq {loss['seq']}，重建后三份均为 {remaining} 分。")
 
 
 def duplicate(cluster):
@@ -87,35 +148,59 @@ def duplicate(cluster):
     return "R2 收到同一事件 3 次，落库 1 次、去重 2 次，总分 30。"
 
 
-def reorder(cluster):
-    # Isolate the direct transport behavior by pausing repair in this experiment.
-    cluster.repair_enabled = False
+def deliver_out_of_order(cluster, *, repair):
+    # The repair-off control isolates direct push so the delayed message cannot
+    # arrive via another route. Normal operation keeps anti-entropy enabled.
+    cluster.repair_enabled = repair
     old = Score("Lin", "old", 20)
     cluster.sim.fault_rules.append(lambda m: [10_000] if m.target == "R2"
                                    and m.kind == "push" and old in m.data["events"] else None)
     complete(cluster, cluster.score(old, "R1"))
     complete(cluster, cluster.score(Score("Lin", "new", 35), "R1"))
-    assert rankings(cluster, "R2")[0] == [("Lin", 35)]
-    cluster.sim.run(10_000 - cluster.sim.now)
-    assert rankings(cluster, "R2")[0] == [("Lin", 55)]
-    received = [row for row in cluster.sim.trace if row["event"] == "delayed_delivery"]
-    assert len(received) == 1 and received[0]["ms"] == 10_010
-    return "旧消息实际延迟 10.000 秒（模拟时间）；R2 先见 35，随后合并为 55。"
+    replica = cluster.nodes["R2"]
+    assert replica.top() == [("Lin", 35)]
+    cluster.sim.record("local_ranking", node="R2", ranking=replica.top())
+    cluster.sim.run(10_010 - cluster.sim.now)
+    assert replica.top() == [("Lin", 55)]
+    delivered = trace_row(cluster, "delayed_delivery", target="R2")
+    assert delivered["ms"] == 10_010
+    applied = trace_row(cluster, "persist", id=old.event_id, node="R2")
+    if repair:
+        assert applied["transport"] == "backfill" and applied["ms"] < delivered["ms"]
+        duplicate = trace_row(cluster, "dedup", id=old.event_id, node="R2", transport="push")
+        assert duplicate["ms"] == delivered["ms"]
+        return (f"补齐开启，旧事件在 {applied['ms']} ms 经 backfill 落盘（seq "
+                f"{applied['seq']}），直推在 10010 ms 去重（seq {duplicate['seq']}）。总分 55。")
+    assert applied["transport"] == "push" and applied["ms"] == delivered["ms"]
+    return (f"补齐暂停以隔离直推。R2 先见 35，旧直推延迟 10 秒后到达（seq "
+            f"{delivered['seq']}），落盘 seq {applied['seq']} 后合计 55。")
+
+
+def reorder(cluster):
+    return deliver_out_of_order(cluster, repair=False)
+
+
+def reorder_with_repair(cluster):
+    return deliver_out_of_order(cluster, repair=True)
 
 
 def restart(cluster):
-    # Crash after the local success is sent, with no peer having received the event.
+    # In the one-copy mode, make sure peers have not received the event before crash.
+    if cluster.write_quorum == 2:
+        seed(cluster, Score("Lin", "recover", 40))
     cluster.sim.partition({"R1"}, {"R2", "R3"})
-    ack, = complete(cluster, cluster.score(Score("Lin", "recover", 40), "R1"))
-    assert ack["durable_at_reply"] == ["R1"]
-    assert rankings(cluster, "R1")[0] == [("Lin", 40)]
+    if cluster.write_quorum == 1:
+        ack, = complete(cluster, cluster.score(Score("Lin", "recover", 40), "R1"))
+        assert ack["status"] == "OK"
+        assert trace_row(cluster, "write_quorum_met", request="recover")["replicas"] == ["R1"]
     node = cluster.nodes["R1"]
+    assert node.top() == [("Lin", 40)]
     assert node.cache is not None
     node.crash()
     assert node.cache is None
     node.start()
     assert node.cache is None
-    assert rankings(cluster, "R1")[0] == [("Lin", 40)]
+    assert node.top() == [("Lin", 40)]
     cluster.sim.heal()
     converge(cluster, *BASE)
     return "R1 丢失内存缓存，重开 SQLite 后仍为 40，随后补齐其他副本。"
@@ -157,7 +242,12 @@ def hot(cluster):
     assert all(lanes) and sum(nodes) == 50
     assert all(row["node"] == OWNERS[row["lane"]] for row in rows)
     assert rankings(cluster, "R3")[0][0] == ("Hot", 50)
-    return f"热点 50/100；四分片热点量 {lanes}；R1/R2/R3 首写 {nodes}；Hot 总分 50。"
+    copies = [len(cluster.nodes[name].store.ids()) for name in BASE]
+    assert copies == [100, 100, 100]
+    cluster.sim.record("hot_distribution", ingress_by_lane=lanes, ingress_by_replica=nodes,
+                       stored_per_replica=copies, queried_replica="R3", hot_score=50)
+    return (f"热点 50/100，四 lane 首写 {lanes}，R1/R2/R3 首写 {nodes}，Hot 总分 50。"
+            f"三副本各全量存储 {copies}，读榜需全量聚合，未测读负载。")
 
 
 def cas(cluster):
@@ -177,6 +267,77 @@ def cas(cluster):
     return "并发 CAS 一 OK、一 CAS_MISMATCH（版本 1）；主节点重启后重试复用回执，总分 50。"
 
 
+def cas_home_down(cluster):
+    home = cluster.nodes["R1"]
+    home.crash()
+    started = cluster.sim.now
+    args = ("Lin", "weekend", 0, "retry-after-crash")
+    claim = cluster.claim("R2", *args)
+    match = cluster.score(Score("Lin", "match-during-crash", 15), "R2")
+    expired, saved = complete(cluster, claim, match)
+    assert (expired["status"], saved["status"]) == ("TIMEOUT", "OK")
+    timeout = trace_row(cluster, "client_timeout", request=args[-1])
+    assert timeout["ms"] - started == 100
+    assert not any(row["event"] == "cas_decision" for row in cluster.sim.trace)
+    home.start()
+    retried, = complete(cluster, cluster.claim("R2", *args))
+    replayed, = complete(cluster, cluster.claim("R2", *args))
+    assert retried == {"status": "OK", "version": 1, "replayed": False}
+    assert replayed == {"status": "OK", "version": 1, "replayed": True}
+    decision = trace_row(cluster, "cas_decision", request=args[-1], status="OK")
+    converge(cluster, *BASE)
+    assert rankings(cluster, "R3")[0] == [("Lin", 65)]
+    return (f"R1 宕机时积分写入仍成功，领奖在 100 ms 超时（seq {timeout['seq']}）。"
+            f"恢复后用原请求号重试成功（seq {decision['seq']}），再次重试复用回执，总分 65。")
+
+
+def cas_without_version(cluster):
+    first = cluster.claim("R2", "Lin", "weekend", 0, "claim-a")
+    second = cluster.claim("R3", "Lin", "weekend", 0, "claim-b")
+    results = complete(cluster, first, second)
+    assert [row["status"] for row in results] == ["OK", "OK"]
+    assert [row["version"] for row in results] == [1, 2]
+    converge(cluster, *BASE)
+    assert rankings(cluster, *BASE) == [[("Lin", 100)]] * 3
+    first_decision = trace_row(cluster, "cas_decision", request="claim-a")
+    second_decision = trace_row(cluster, "cas_decision", request="claim-b")
+    return (f"去掉版本比较，两条领取请求都 OK（seq {first_decision['seq']} 和 "
+            f"{second_decision['seq']}），版本依次为 1、2，实际共发 100 分。")
+
+
+def quorum_ack_loss(cluster):
+    def drop_acks(message):
+        return [] if message.kind == "write_ack" else None
+
+    cluster.sim.fault_rules.append(drop_acks)
+    event = Score("Lin", "lost-ack", 30)
+    timeout, = complete(cluster, cluster.score(event, "R1"))
+    assert timeout["status"] == "TIMEOUT"
+    assert all(event.event_id in node.store.ids() for node in cluster.nodes.values())
+    timed_out = trace_row(cluster, "client_timeout", request=event.nonce)
+    assert not any(row["event"] == "write_quorum_met" for row in cluster.sim.trace)
+    cluster.sim.fault_rules.remove(drop_acks)
+    retry, = complete(cluster, cluster.score(event, "R1"))
+    assert retry == {"status": "OK", "duplicate": True}
+    confirmed = trace_row(cluster, "write_quorum_met", request=event.nonce)
+    assert len(confirmed["replicas"]) == 2
+    assert rankings(cluster, "R2")[0] == [("Lin", 30)]
+
+    # Leave each copy with one unique event and the common 30-point event.
+    cluster.sim.fault_rules.append(
+        lambda message: [] if message.kind in ("push", "backfill") else None)
+    left = cluster.score(Score("Lin", "merge-left", 10), "R1")
+    right = cluster.score(Score("Lin", "merge-right", 20), "R2")
+    assert [row["status"] for row in complete(cluster, left, right)] == ["TIMEOUT"] * 2
+    assert cluster.nodes["R1"].top() == [("Lin", 40)]
+    assert cluster.nodes["R2"].top() == [("Lin", 50)]
+    assert rankings(cluster, "R1")[0] == [("Lin", 60)]
+    merged = trace_row(cluster, "read_quorum_met", node="R1", replicas=["R1", "R2"])
+    return (f"三份已落盘，复制确认丢失导致超时（seq {timed_out['seq']}）。"
+            f"同一事件重试收齐确认（seq {confirmed['seq']}），总分 30。"
+            f"互补快照 40 和 50 按事件 ID 去重合并成 60（seq {merged['seq']}）。")
+
+
 def clock(cluster):
     complete(cluster, cluster.score(Score("Lin", "before-clock", 15), "R1"))
     cluster.sim.wall_offset -= 60_000
@@ -187,7 +348,8 @@ def clock(cluster):
     writes = [row for row in cluster.sim.trace if row["event"] == "persist"
               and row.get("source") == "client"]
     assert writes[0]["ms"] < writes[1]["ms"] and writes[0]["wall_ms"] > writes[1]["wall_ms"]
-    return "墙上时钟倒退 60 秒，单调调度继续；三份榜单都为 40。"
+    return (f"墙钟倒退 60 秒，新写入的 wall_ms={writes[1]['wall_ms']} 小于旧写入的 "
+            f"{writes[0]['wall_ms']}，单调 ms 仍递增。事件并集合计 40，CAS 使用行版本。")
 
 
 def lost(cluster):
@@ -204,18 +366,26 @@ def lost(cluster):
 
 # Predictions are printed before the simulator runs each experiment.
 SCENARIOS = {
-    "stale": ("成功写入不等待全部副本，R2 可能先给出旧榜首。", stale),
+    "stale": ("异步复制期间 R2 本地可能给出旧榜首，两副本读可合并复制进度。", stale),
     "crash": ("掉一个副本时可写入其他副本，恢复后补数据。", crash),
-    "partition": ("分区两侧可记分，跨区 CAS 超时，恢复后合并。", partition),
+    "partition": ("能满足写门槛的分区可记分，跨区 CAS 超时，恢复后合并。", partition),
     "duplicate": ("复制同一消息三次，积分只累加一次。", duplicate),
     "reorder": ("旧事件末尾才到，仍应加入已经存在的新事件。", reorder),
+    "reorder-repair": ("保持补齐开启，摘要路径先送达旧事件，晚到的直推被去重。", reorder_with_repair),
     "restart": ("内存缓存随宕机清除，持久化事件可重建榜单。", restart),
     "migration": ("迁移未完成时不能接入，重启后从已落盘位置补齐。", migration),
     "hot": ("热点请求分到四个逻辑分片，聚合后玩家积分保持正确。", hot),
     "cas": ("两个客户端同时用版本 0 领取同一奖励，只有一个能获奖。", cas),
+    "cas-r1-down": ("R1 宕机时普通积分仍可写，领奖超时，恢复后同请求号可重试。", cas_home_down),
+    "cas-no-version": ("反例中去掉版本条件，两个不同请求都成功，重复发放 100 分。", cas_without_version),
     "clock": ("墙上时钟倒退不影响并集合并与消息调度。", clock),
     "lost": ("客户端超时可能发生在落盘之后，重试同一事件不会多算。", lost),
+    "quorum-w1": ("固定读两副本，单副本确认与读集合可以完全错开，唯一新副本丢盘后丢分。", quorum_partition),
+    "quorum-w2": ("固定读两副本，孤立 R1 无法确认，双副本确认的写入能抵抗一次丢盘。", quorum_partition),
+    "quorum-ack-loss": ("写入需要真实确认消息，远端已落盘但确认丢失仍会超时。", quorum_ack_loss),
 }
+
+QUORUM_PROFILES = {"quorum-w1": 1, "quorum-w2": 2, "quorum-ack-loss": 2}
 
 
 def main():
@@ -223,8 +393,15 @@ def main():
     parser.add_argument("scenario", nargs="?", default="all", choices=("all", *SCENARIOS))
     parser.add_argument("--trace-dir", type=Path, help="write one JSONL event trace per scenario")
     parser.add_argument("--pause", action="store_true", help="pause after each prediction")
+    parser.add_argument("--quorum", type=int, choices=(1, 2),
+                        help="override match write quorum and read two fixed voters")
     options = parser.parse_args()
-    cases = SCENARIOS if options.scenario == "all" else (options.scenario,)
+    scenario = options.scenario
+    if scenario == "partition" and options.quorum is not None:
+        scenario = f"quorum-w{options.quorum}"
+    if scenario in QUORUM_PROFILES and options.quorum not in (None, QUORUM_PROFILES[scenario]):
+        parser.error(f"{scenario} requires --quorum {QUORUM_PROFILES[scenario]}")
+    cases = SCENARIOS if scenario == "all" else (scenario,)
     if options.trace_dir:
         options.trace_dir.mkdir(parents=True, exist_ok=True)
     for name in cases:
@@ -233,7 +410,10 @@ def main():
         if options.pause:
             input("按回车注入故障或开始负载实验。")
         with TemporaryDirectory(prefix=f"leaderboard-{name}-") as directory:
-            cluster = Cluster(directory)
+            write_quorum = QUORUM_PROFILES.get(name, options.quorum or 1)
+            read_quorum = 2 if name in QUORUM_PROFILES or options.quorum is not None else 1
+            cluster = Cluster(directory, write_quorum=write_quorum, read_quorum=read_quorum,
+                              compare_bonus_version=name != "cas-no-version")
             try:
                 observed = experiment(cluster)
             finally:

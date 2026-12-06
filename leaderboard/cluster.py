@@ -1,4 +1,5 @@
 """Three writers, asynchronous replication, and one optional joining replica."""
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -44,6 +45,12 @@ class Replica:
         self.cache = None
         self.sim.record("crash", node=self.name)
 
+    def lose_disk(self):
+        """Destroy this simulator replica's database and leave the node offline."""
+        self.crash()
+        self.path.unlink()
+        self.sim.record("disk_loss", node=self.name)
+
     def close(self):
         if self.alive:
             self.store.close()
@@ -54,7 +61,7 @@ class Replica:
             self.cache = self.store.top()
         return self.cache.copy()
 
-    def persist(self, events, source):
+    def persist(self, events, source, *, transport="client"):
         added = self.store.merge(events)
         if added:
             self.cache = None
@@ -64,13 +71,14 @@ class Replica:
             applied.discard(event.event_id)
             self.sim.record("persist" if inserted else "dedup",
                             node=self.name, source=source, player=event.player, points=event.points,
-                            id=event.event_id, lane=event.lane)
+                            id=event.event_id, lane=event.lane, transport=transport)
         return added
 
-    def fanout(self, events):
+    def fanout(self, events, acknowledge=None):
         for name in self.cluster.nodes:
             if name != self.name and events and self.cluster.nodes[name].serving:
-                self.sim.send(self.name, name, "push", events=tuple(events))
+                self.sim.send(self.name, name, "push", events=tuple(events),
+                              acknowledge=acknowledge if name in BASE else None)
 
     def repair(self, generation):
         if not self.alive or generation != self.generation:
@@ -88,7 +96,11 @@ class Replica:
 
     def receive(self, message):
         if message.kind in ("push", "backfill"):
-            self.persist(message.data["events"], message.source)
+            self.persist(message.data["events"], message.source, transport=message.kind)
+            acknowledge = message.data.get("acknowledge")
+            if acknowledge is not None:
+                # A received copy can vote only after its SQLite transaction has returned.
+                self.sim.send(self.name, message.source, "write_ack", accept=acknowledge)
         elif message.kind == "digest":
             data = message.data
             missing = self.store.missing(data["known"], data["limit"])
@@ -100,10 +112,18 @@ class Replica:
                           result=result, reply=message.data["reply"])
         elif message.kind == "cas_reply":
             message.data["reply"](message.data["result"])
+        elif message.kind == "write_ack":
+            message.data["accept"](message.source, None)
+        elif message.kind == "read_request":
+            self.sim.send(self.name, message.source, "read_reply", accept=message.data["accept"],
+                          snapshot=self.store.events())
+        elif message.kind == "read_reply":
+            message.data["accept"](message.source, message.data["snapshot"])
 
     def cas(self, player, offer, expected, request):
         assert self.name == HOME
-        result, score = self.store.claim(player, offer, expected, request)
+        result, score = self.store.claim(player, offer, expected, request,
+                                         compare_version=self.cluster.compare_bonus_version)
         self.sim.record("cas_decision", node=self.name, request=request, **result)
         if score:
             self.cache = None
@@ -114,11 +134,19 @@ class Replica:
 
 
 class Cluster:
-    def __init__(self, directory, *, repair=True):
+    def __init__(self, directory, *, repair=True, write_quorum=1, read_quorum=None,
+                 compare_bonus_version=True):
+        read_quorum = write_quorum if read_quorum is None else read_quorum
+        for threshold in (write_quorum, read_quorum):
+            if type(threshold) is not int or not 1 <= threshold <= len(BASE):
+                raise ValueError("quorum must be an integer within the fixed voter count")
         self.directory = Path(directory)
         self.sim = Simulation()
         self.nodes = self.sim.nodes
         self.repair_enabled = repair
+        self.write_quorum = write_quorum
+        self.read_quorum = read_quorum
+        self.compare_bonus_version = compare_bonus_version
         for name in BASE:
             self.nodes[name] = Replica(self, name)
 
@@ -157,6 +185,8 @@ class Cluster:
                 self.sim.record("response_received", node=node, request=name, **result)
 
         def reply(result):
+            if call.result is not None:
+                return
             if lose_reply:
                 self.sim.record("client_reply_lost", node=node, request=name, **result)
             else:
@@ -178,6 +208,26 @@ class Cluster:
         self.sim.later(100, timeout)
         return call
 
+    def collect_quorum(self, coordinator, kind, request, threshold, finish, **trace_fields):
+        """Return a per-attempt collector for distinct responses in the fixed voter set."""
+        generation = coordinator.generation
+        responses = {}
+
+        def accept(replica, snapshot):
+            if (not coordinator.alive or coordinator.generation != generation
+                    or len(responses) >= threshold or replica not in BASE
+                    or replica in responses):
+                return
+            responses[replica] = snapshot
+            self.sim.record(f"{kind}_vote", node=coordinator.name, request=request, replica=replica,
+                            **trace_fields)
+            if len(responses) == threshold:
+                self.sim.record(f"{kind}_quorum_met", node=coordinator.name, request=request,
+                                quorum=threshold, replicas=sorted(responses), **trace_fields)
+                finish(responses)
+
+        return accept
+
     def score(self, event, node=None, *, lose_reply=False):
         if (not isinstance(event.player, str) or not event.player
                 or not isinstance(event.nonce, str) or not event.nonce
@@ -191,11 +241,17 @@ class Cluster:
 
         def operation(target, reply):
             added = target.persist([event], "client")
-            replica_copies = [name for name, replica in self.nodes.items()
-                              if replica.alive and event.event_id in replica.store.ids()]
-            reply({"status": "OK", "duplicate": not added, "durable_at_reply": replica_copies})
-            # Re-sending even on retry can accelerate a missing replica's recovery.
-            target.fanout([event])
+
+            def confirmed(_):
+                reply({"status": "OK", "duplicate": not added})
+
+            acknowledge = self.collect_quorum(target, "write", event.nonce, self.write_quorum,
+                                               confirmed, id=event.event_id)
+            if target.name in BASE:
+                acknowledge(target.name, None)
+            # Re-sending on retry can accelerate recovery and obtain new confirmations.
+            target.fanout([event], acknowledge if self.write_quorum > 1 or target.name not in BASE
+                          else None)
 
         return self.request(node, event.nonce, operation, lose_reply=lose_reply)
 
@@ -214,5 +270,27 @@ class Cluster:
         return self.request(ingress, request, operation)
 
     def read(self, node):
-        return self.request(node, "top", lambda replica, reply: reply(
-            {"status": "OK", "ranking": replica.top()}))
+        def operation(replica, reply):
+            if self.read_quorum == 1 and replica.name in BASE:
+                self.sim.record("read_quorum_met", node=node, request="top", quorum=1,
+                                replicas=[node])
+                reply({"status": "OK", "ranking": replica.top()})
+                return
+
+            def merged(snapshots):
+                totals = defaultdict(int)
+                events = {score.event_id: score for snapshot in snapshots.values()
+                          for score in snapshot}
+                for score in events.values():
+                    totals[score.player] += score.points
+                ranking = sorted(totals.items(), key=lambda row: (-row[1], row[0]))
+                reply({"status": "OK", "ranking": ranking})
+
+            accept = self.collect_quorum(replica, "read", "top", self.read_quorum, merged)
+            if node in BASE:
+                accept(node, replica.store.events())
+            for peer in BASE:
+                if peer != node:
+                    self.sim.send(node, peer, "read_request", accept=accept)
+
+        return self.request(node, "top", operation)
