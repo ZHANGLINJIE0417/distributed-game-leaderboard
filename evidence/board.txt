@@ -1,0 +1,64 @@
+阶段 0：写入 5 位玩家的初始积分并等待三台服务器同步。
+
+== 初始排行榜  (模拟时间 100 ms) ==
+#   R1              R2              R3
+1   Lin 120         Lin 120         Lin 120
+2   Qiao 100        Qiao 100        Qiao 100
+3   Wang 80         Wang 80         Wang 80
+4   Chen 60         Chen 60         Chen 60
+5   Zhao 40         Zhao 40         Zhao 40
+[一致] 三台服务器排行榜相同
+
+阶段 1：模拟 R2 复制延迟，观察 R1 刚写完时 R2 读到旧排名，同步后一致。
+
+== R1 刚写完  (模拟时间 140 ms) ==
+#   R1              R2              R3
+1   Wang 140        Lin 120         Wang 140
+2   Lin 120         Qiao 100        Lin 120
+3   Chen 105        Wang 80         Chen 105
+4   Qiao 100        Chen 60         Qiao 100
+5   Zhao 40         Zhao 40         Zhao 40
+[不一致] R2 与 R1 不同（这些服务器还没收到全部更新，读到的是旧排名）
+
+== 同步完成后  (模拟时间 220 ms) ==
+#   R1              R2              R3
+1   Wang 140        Wang 140        Wang 140
+2   Lin 120         Lin 120         Lin 120
+3   Chen 105        Chen 105        Chen 105
+4   Qiao 100        Qiao 100        Qiao 100
+5   Zhao 40         Zhao 40         Zhao 40
+[一致] 三台服务器排行榜相同
+
+阶段 2：将 R1 与 R2/R3 网络分区，两边各自记分，恢复后自动合并。
+
+== 分区中  (模拟时间 260 ms) ==
+#   R1              R2              R3
+1   Wang 140        Qiao 150        Qiao 150
+2   Zhao 130        Wang 140        Wang 140
+3   Lin 120         Lin 120         Lin 120
+4   Chen 105        Chen 105        Chen 105
+5   Qiao 100        Zhao 40         Zhao 40
+[不一致] R2、R3 与 R1 不同（这些服务器还没收到全部更新，读到的是旧排名）
+
+== 网络恢复后  (模拟时间 320 ms) ==
+#   R1              R2              R3
+1   Qiao 150        Qiao 150        Qiao 150
+2   Wang 140        Wang 140        Wang 140
+3   Zhao 130        Zhao 130        Zhao 130
+4   Lin 120         Lin 120         Lin 120
+5   Chen 105        Chen 105        Chen 105
+[一致] 三台服务器排行榜相同
+
+阶段 3：热点玩家 Lin 集中提交 20 局积分，按分片分散入口接收并最终一致。
+热点玩家 Lin 的 20 条积分由 R1:10 R2:4 R3:6 接收
+
+== 热点写入后  (模拟时间 340 ms) ==
+#   R1              R2              R3
+1   Lin 220         Lin 220         Lin 220
+2   Qiao 160        Qiao 160        Qiao 160
+3   Wang 150        Wang 150        Wang 150
+4   Zhao 140        Zhao 140        Zhao 140
+5   Chen 115        Chen 115        Chen 115
+[一致] 三台服务器排行榜相同
+
+演示结束：所有服务器最终排行榜一致。
