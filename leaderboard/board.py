@@ -7,6 +7,9 @@ from .demo import complete, converge
 from .store import Score
 
 
+STARTING_SCORES = (("Lin", 120), ("Qiao", 100), ("Wang", 80), ("Chen", 60), ("Zhao", 40))
+
+
 def show(cluster, title):
     boards = {name: [tuple(row) for row in cluster.nodes[name].top()] for name in BASE}
     print(f"\n== {title}  (模拟时间 {cluster.sim.now} ms) ==")
@@ -50,7 +53,7 @@ def run_demo(*, do_pause=False):
         cluster = Cluster(tmpdir, write_quorum=1, read_quorum=1)
         try:
             print("阶段 0：写入 5 位玩家的初始积分并等待三台服务器同步。")
-            for player, pts in (("Lin", 120), ("Qiao", 100), ("Wang", 80), ("Chen", 60), ("Zhao", 40)):
+            for player, pts in STARTING_SCORES:
                 play(cluster, player, pts, "R1")
             converge(cluster, *BASE)
             show(cluster, "初始排行榜")

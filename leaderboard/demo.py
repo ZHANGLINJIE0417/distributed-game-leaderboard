@@ -67,7 +67,7 @@ def crash(cluster):
     return "R3 宕机时 R1 写成功、R2 可读 25；R3 恢复后补齐 25。"
 
 
-def partition(cluster):
+def partition_steps(cluster):
     cluster.sim.partition({"R1"}, {"R2", "R3"})
     cluster.sim.fault_rules.append(
         lambda m: [10, 11, 12] if (m.source, m.target, m.kind) == ("R2", "R3", "push") else None)
@@ -88,15 +88,29 @@ def partition(cluster):
         assert right["ranking"] == [("Lin", 35)]
     else:
         assert (left["ranking"], right["ranking"]) == ([("Lin", 20)], [("Lin", 35)])
+    yield "partitioned"
     cluster.sim.heal()
     converge(cluster, *BASE)
     assert rankings(cluster, *BASE) == [[("Lin", 55)]] * 3
+    yield "healed"
     return (f"分区期间 R1 写入 {west_status}，R2 写入 OK。区内三发只计一次，"
             "跨区 CAS 超时。网络恢复后榜单均为 55。")
 
 
-def quorum_partition(cluster):
-    summary = partition(cluster)
+def finish_steps(steps):
+    while True:
+        try:
+            next(steps)
+        except StopIteration as finished:
+            return finished.value
+
+
+def partition(cluster):
+    return finish_steps(partition_steps(cluster))
+
+
+def quorum_partition_steps(cluster):
+    summary = yield from partition_steps(cluster)
     quorum = cluster.write_quorum
     right = trace_row(cluster, "read_quorum_met", node="R2", replicas=["R2", "R3"])
     if quorum == 1:
@@ -121,19 +135,26 @@ def quorum_partition(cluster):
     assert ack["status"] == "OK"
     written = trace_row(cluster, "write_quorum_met", request=event.nonce)
     assert written["replicas"] == list(BASE[:quorum])
+    yield "confirmed"
     cluster.sim.partition({"R1"}, {"R2", "R3"})
     cluster.nodes["R1"].lose_disk()
     loss = trace_row(cluster, "disk_loss", node="R1")
     remaining = 55 if quorum == 1 else 65
     assert rankings(cluster, "R2")[0] == [("Lin", remaining)]
+    yield "disk-lost"
     cluster.sim.run(200)
     cluster.nodes["R1"].start()
     cluster.sim.heal()
     converge(cluster, *BASE)
     assert rankings(cluster, *BASE) == [[("Lin", remaining)]] * 3
     assert (event.event_id in cluster.nodes["R1"].store.ids()) == (quorum == 2)
+    yield "recovered"
     return (f"{summary}{separation}。加 10 分确认 seq {written['seq']}，R1 丢盘 "
             f"seq {loss['seq']}，重建后三份均为 {remaining} 分。")
+
+
+def quorum_partition(cluster):
+    return finish_steps(quorum_partition_steps(cluster))
 
 
 def duplicate(cluster):

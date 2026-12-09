@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>游戏排行榜 · 故障演示</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="bar-inner">
+      <div class="brand"><i aria-hidden="true"></i><span>排行榜实验台</span></div>
+      <nav class="main-nav" aria-label="演示页面"><button type="button" id="show-game" aria-pressed="true">多人排行榜</button><button type="button" id="show-lab" aria-pressed="false">分区与丢盘</button></nav>
+      <span class="course">并行与分布式计算 · 大数据2班第九组</span>
+    </div>
+  </header>
+  <main class="lab">
+    <section id="game-panel" aria-labelledby="game-title">
+      <div class="intro game-intro">
+        <div><h1 id="game-title">游戏积分排行榜</h1><p>选择副本查看榜单，给玩家加分后观察名次和异步复制。</p></div>
+        <div class="game-status"><span id="game-network" class="network">连接中</span><p class="sim-clock">模拟时间 <b id="game-time">—</b> ms</p></div>
+      </div>
+      <div class="game-body">
+        <section class="main-ranking" aria-labelledby="main-rank-title">
+          <div class="game-heading"><h2 id="main-rank-title">本地排行</h2>
+            <div class="mode game-nodes" id="game-nodes" role="group" aria-label="榜单副本">
+              <button type="button" data-node="R1" aria-pressed="true">R1</button>
+              <button type="button" data-node="R2" aria-pressed="false">R2</button>
+              <button type="button" data-node="R3" aria-pressed="false">R3</button>
+            </div>
+          </div>
+          <table class="rank-table">
+            <thead><tr><th scope="col">名次</th><th scope="col">玩家</th><th scope="col">积分</th></tr></thead>
+            <tbody id="players"><tr><td colspan="3">正在读取榜单…</td></tr></tbody>
+          </table>
+        </section>
+        <aside class="game-actions" aria-label="比赛操作与副本比较">
+          <form id="score-form" class="score-form">
+            <h2>提交比赛积分</h2>
+            <div class="field-row">
+              <label>玩家<select id="player"><option>Wang</option><option>Lin</option><option>Qiao</option><option>Chen</option><option>Zhao</option></select></label>
+              <label>加分<input id="points" type="number" min="1" max="500" step="1" value="60" required></label>
+              <label>入口副本<select id="ingress"><option>R1</option><option>R2</option><option>R3</option></select></label>
+            </div>
+            <div class="game-buttons">
+              <button type="submit" id="submit-score" class="primary" disabled>提交加分</button>
+              <button type="button" id="sync" class="quiet" disabled>推进同步</button>
+              <button type="button" id="reset-game" class="quiet" disabled>重置</button>
+            </div>
+            <p id="game-message" aria-live="polite">正在初始化三个副本。</p>
+          </form>
+          <section class="leaders" aria-labelledby="leaders-title">
+            <h2 id="leaders-title">三台副本的榜首</h2>
+            <div id="leaders"></div>
+          </section>
+        </aside>
+      </div>
+    </section>
+    <section id="lab-panel" hidden aria-labelledby="lab-title">
+    <div class="intro">
+      <div>
+        <h1 id="lab-title">游戏排行榜故障演示</h1>
+        <p>固定读 2，对比两种写入门槛下的分区与丢盘结果。</p>
+      </div>
+      <div class="mode" role="group" aria-label="选择写入门槛">
+        <button id="mode1" type="button" aria-pressed="true">写 1 <span>单份确认</span></button>
+        <button id="mode2" type="button" aria-pressed="false">写 2 <span>双份确认</span></button>
+      </div>
+    </div>
+
+    <section class="run" aria-labelledby="stage-name">
+      <ol id="timeline" class="timeline" aria-label="实验步骤">
+        <li>预测</li><li>网络分区</li><li>复联补齐</li><li>写入 +10</li><li>R1 丢盘</li><li>恢复完成</li>
+      </ol>
+      <div class="stage">
+        <div class="stage-copy" aria-live="polite" aria-atomic="true">
+          <h2 id="stage-name">准备实验</h2>
+          <p id="stage-detail">正在连接本地 Python 模拟器。</p>
+          <p id="run-error" class="error" role="alert" hidden></p>
+        </div>
+        <div class="controls">
+          <button type="button" id="restart" class="quiet">重置</button>
+          <button type="button" id="advance" class="primary" disabled>连接中</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="scoreboard" aria-labelledby="board-title">
+      <div class="board-bar">
+        <div class="board-heading">
+          <h2 id="board-title">副本本地榜单</h2>
+          <span id="connection" class="network" data-state="normal">链路连通</span>
+        </div>
+        <p class="sim-clock">模拟时间 <b id="sim-time">—</b> ms</p>
+      </div>
+      <div class="replicas" id="replicas" aria-label="各副本榜单"></div>
+    </section>
+
+    <section class="evidence" aria-label="结果和证据">
+      <div class="events">
+        <div class="section-title">
+          <h2>本步证据</h2>
+          <button type="button" id="inspect" class="quiet" disabled>查看轨迹</button>
+        </div>
+        <ul id="events" aria-label="当前步骤的关键事件"></ul>
+      </div>
+      <div class="outcomes">
+        <div class="section-title"><h2>丢盘对照</h2><span>恢复后三台一致时记录</span></div>
+        <div class="totals">
+          <div><span>写 1</span><strong id="result1">—</strong></div>
+          <div><span>写 2</span><strong id="result2">—</strong></div>
+        </div>
+        <p id="comparison">完成两组实验后，在这里对照最终积分。</p>
+      </div>
+    </section>
+    </section>
+  </main>
+
+  <dialog id="trace-dialog">
+    <header><h2>模拟器事件轨迹</h2><button id="close-trace" type="button" class="quiet">关闭</button></header>
+    <p id="trace-info"></p>
+    <pre id="raw-trace" tabindex="0"></pre>
+    <button type="button" id="download" class="primary">保存 JSONL</button>
+  </dialog>
+
+  <template id="replica-template">
+    <article class="replica">
+      <header><h3></h3><span class="node-state"></span></header>
+      <div class="ranking"></div>
+    </article>
+  </template>
+</body>
+</html>

@@ -4,6 +4,13 @@
 
 公开仓库：[https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard](https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard)
 
+## 网页演示
+
+- [直接打开在线演示](https://leaderboard-lab-group9.astutebuddy6.chatgpt.site)，可查看五人排行榜、提交积分、推进副本同步，以及逐步运行写 1／写 2 的分区和丢盘实验。
+- [下载本地网页版 ZIP](https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard/raw/refs/heads/main/downloads/leaderboard-web.zip)。解压整个压缩包，Windows 双击 `START-WINDOWS.cmd`，或在解压目录运行 `py -3 -B serve.py --open`。macOS／Linux 用 `python3 -B serve.py --open`。需要 Python 3.9 或更新版本，页面由本机启动，无额外 Python 依赖。也可用 GitHub 的 **Code → Download ZIP** 直接下载整个仓库，启动方法相同。
+
+录屏时先在「多人排行榜」给 Wang 加 60 分，切换副本观察旧榜，再推进同步。随后在「分区与丢盘」先说预测，再点击各阶段按钮，比较 55／65 分。可在「查看轨迹」保存 JSONL。完整步骤见 [网页演示说明](网页演示说明.md)。
+
 ## 这个项目做什么
 
 这是一个面向**场景 3（游戏排行榜）**的分布式存储模拟程序：针对写入量大、允许短时间读到旧排名、热门玩家容易形成热点的特点，重点实现并验证**最终一致性、异步复制、热点分片**以及单次领奖的线性条件更新。程序在单进程内用独立 SQLite 文件模拟 3 台常驻副本（`R1`、`R2`、`R3`）和 1 台待迁移节点（`R4`），通过可控故障注入验证在宕机、断网、乱序、丢盘和时钟回拨下排行榜依然收敛到正确结果。
@@ -143,6 +150,7 @@ python3 -B -m leaderboard.demo quorum-ack-loss --trace-dir traces
 ## 代码入口
 
 - `leaderboard/demo.py`：20 个故障场景、对照反例及可复现实验断言。
+- `serve.py`、`web/`、`START-WINDOWS.cmd`：本地网页服务、界面和 Windows 启动脚本。
 - `leaderboard/board.py`：多人游戏排行榜终端演示，直观展示旧排名、分区与热点分流。
 - `leaderboard/sim.py`：单调时间、调度队列、分区与消息投递。
 - `leaderboard/cluster.py`：路由、读写 quorum、异步复制、CAS 恢复门、迁移与请求超时。
