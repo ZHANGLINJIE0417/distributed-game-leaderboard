@@ -74,6 +74,6 @@ class Simulation:
         if (source, target) in self.blocked or not self.nodes[target].alive:
             self.record("delivery_drop", source=source, target=target, kind=message.kind)
             return
-        if delay == 10_000:
+        if delay >= 1000:
             self.record("delayed_delivery", source=source, target=target, kind=message.kind)
         self.nodes[target].receive(message)

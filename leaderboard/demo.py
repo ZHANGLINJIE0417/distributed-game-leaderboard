@@ -1,5 +1,6 @@
 """Reproduce course scenarios. Every observation is backed by an assertion and trace."""
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -244,10 +245,14 @@ def hot(cluster):
     assert rankings(cluster, "R3")[0][0] == ("Hot", 50)
     copies = [len(cluster.nodes[name].store.ids()) for name in BASE]
     assert copies == [100, 100, 100]
+    player_lane = int(sha256("Hot".encode()).hexdigest()[:8], 16) % LANES
+    owner = OWNERS[player_lane]
+    assert max(nodes) < 50
     cluster.sim.record("hot_distribution", ingress_by_lane=lanes, ingress_by_replica=nodes,
-                       stored_per_replica=copies, queried_replica="R3", hot_score=50)
+                       stored_per_replica=copies, queried_replica="R3", hot_score=50,
+                       player_sharding_owner=owner)
     return (f"热点 50/100，四 lane 首写 {lanes}，R1/R2/R3 首写 {nodes}，Hot 总分 50。"
-            f"三副本各全量存储 {copies}，读榜需全量聚合，未测读负载。")
+            f"若按玩家名分片，50 次全部落在 {owner}。三副本各全量存储 {copies}，读榜需全量聚合，未测读负载。")
 
 
 def cas(cluster):
@@ -305,6 +310,36 @@ def cas_without_version(cluster):
             f"{second_decision['seq']}），版本依次为 1、2，实际共发 100 分。")
 
 
+def cas_disk_loss(cluster):
+    first, = complete(cluster, cluster.claim("R2", "Lin", "weekend", 0, "claim-a"))
+    assert first == {"status": "OK", "version": 1, "replayed": False}
+    assert len(trace_row(cluster, "bonus_write_quorum_met", request="claim-a")["replicas"]) == 2
+    converge(cluster, *BASE)
+    cluster.nodes["R3"].crash()
+    home = cluster.nodes["R1"]
+    home.lose_disk()
+    home.start()
+    blocked, = complete(cluster, cluster.claim("R2", "Lin", "weekend", 0, "claim-b"))
+    if cluster.bonus_recovery:
+        assert blocked == {"status": "NOT_READY"}
+        cluster.nodes["R3"].start()
+        cluster.sim.until(lambda: home.cas_ready)
+        ready = trace_row(cluster, "cas_ready", node="R1")
+        mismatch, = complete(cluster, cluster.claim("R2", "Lin", "weekend", 0, "claim-b"))
+        assert mismatch["status"] == "CAS_MISMATCH"
+        replay, = complete(cluster, cluster.claim("R2", "Lin", "weekend", 0, "claim-a"))
+        assert replay["status"] == "OK" and replay["replayed"]
+        converge(cluster, *BASE)
+        assert rankings(cluster, *BASE) == [[("Lin", 50)]] * 3
+        return (f"R1 丢盘后先向 R2、R3 拉取领奖记录；R3 宕机期间领奖返回 NOT_READY，"
+                f"R3 恢复后 seq {ready['seq']} 恢复服务，新请求 CAS_MISMATCH，原请求复用回执，总分 50。")
+    assert blocked["status"] == "OK"
+    cluster.nodes["R3"].start()
+    converge(cluster, *BASE)
+    assert rankings(cluster, *BASE) == [[("Lin", 100)]] * 3
+    return "关闭恢复同步后，丢盘的 R1 忘记已领奖记录，第二个请求也成功，重复发放共 100 分。"
+
+
 def quorum_ack_loss(cluster):
     def drop_acks(message):
         return [] if message.kind == "write_ack" else None
@@ -352,6 +387,30 @@ def clock(cluster):
             f"{writes[0]['wall_ms']}，单调 ms 仍递增。事件并集合计 40，CAS 使用行版本。")
 
 
+def clock_lww(cluster):
+    registers = {}
+
+    def lww_write(node, total):
+        ts = cluster.sim.now + cluster.sim.wall_offset
+        registers[node] = (total, ts)
+        cluster.sim.record("lww_write", node=node, total=total, wall_ms=ts)
+        return ts
+
+    ts_old = lww_write("R1", 15)
+    cluster.sim.run(10)
+    cluster.sim.wall_offset -= 60_000
+    cluster.sim.record("wall_clock_shift", adjustment_ms=-60_000)
+    ts_new = lww_write("R2", 40)
+    winner_total, _ = max(registers.values(), key=lambda item: item[1])
+    assert winner_total == 15
+    complete(cluster, cluster.score(Score("Lin", "lww-a", 15), "R1"),
+             cluster.score(Score("Lin", "lww-b", 25), "R2"))
+    converge(cluster, *BASE)
+    assert rankings(cluster, *BASE) == [[("Lin", 40)]] * 3
+    return (f"按墙钟 LWW 比较：前写总分 15（wall_ms={ts_old}）大于回拨后的后写总分 40"
+            f"（wall_ms={ts_new}），LWW 保留 15、丢掉 +25；事件并集仍合并为 40。")
+
+
 def lost(cluster):
     event = Score("Lin", "lost-reply", 30)
     timeout, = complete(cluster, cluster.score(event, "R1", lose_reply=True))
@@ -378,7 +437,10 @@ SCENARIOS = {
     "cas": ("两个客户端同时用版本 0 领取同一奖励，只有一个能获奖。", cas),
     "cas-r1-down": ("R1 宕机时普通积分仍可写，领奖超时，恢复后同请求号可重试。", cas_home_down),
     "cas-no-version": ("反例中去掉版本条件，两个不同请求都成功，重复发放 100 分。", cas_without_version),
+    "cas-disk-loss": ("R1 丢盘后必须先从 R2、R3 恢复领奖记录才能再处理 CAS，奖励不会发两次。", cas_disk_loss),
+    "cas-disk-loss-unsafe": ("反例：关闭恢复同步，丢盘的 R1 会再次发奖，共 100 分。", cas_disk_loss),
     "clock": ("墙上时钟倒退不影响并集合并与消息调度。", clock),
+    "clock-lww": ("反例：若按墙钟做最后写入胜出，时钟回拨后新写入会被当成旧值丢掉。", clock_lww),
     "lost": ("客户端超时可能发生在落盘之后，重试同一事件不会多算。", lost),
     "quorum-w1": ("固定读两副本，单副本确认与读集合可以完全错开，唯一新副本丢盘后丢分。", quorum_partition),
     "quorum-w2": ("固定读两副本，孤立 R1 无法确认，双副本确认的写入能抵抗一次丢盘。", quorum_partition),
@@ -413,7 +475,8 @@ def main():
             write_quorum = QUORUM_PROFILES.get(name, options.quorum or 1)
             read_quorum = 2 if name in QUORUM_PROFILES or options.quorum is not None else 1
             cluster = Cluster(directory, write_quorum=write_quorum, read_quorum=read_quorum,
-                              compare_bonus_version=name != "cas-no-version")
+                              compare_bonus_version=name != "cas-no-version",
+                              bonus_recovery=name != "cas-disk-loss-unsafe")
             try:
                 observed = experiment(cluster)
             finally:

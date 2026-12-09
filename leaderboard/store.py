@@ -8,6 +8,11 @@ LANES = 4
 BONUS = 50
 
 
+def bonus_score(player, offer, request):
+    nonce = json.dumps([offer, request], ensure_ascii=False, separators=(",", ":"))
+    return Score(player, nonce, BONUS, "bonus")
+
+
 @dataclass(frozen=True)
 class Score:
     player: str
@@ -65,7 +70,8 @@ class Store:
             if receipt:
                 if receipt[:3] != (player, offer, expected):
                     return {"status": "ID_CONFLICT"}, None
-                return {"status": receipt[3], "version": receipt[4], "replayed": True}, None
+                score = bonus_score(player, offer, request) if receipt[3] == "OK" else None
+                return {"status": receipt[3], "version": receipt[4], "replayed": True}, score
             self.db.execute("INSERT OR IGNORE INTO bonus VALUES (?, ?, 0)", (player, offer))
             statement = "UPDATE bonus SET version=version+1 WHERE player=? AND offer=?"
             parameters = (player, offer)
@@ -78,8 +84,7 @@ class Store:
             score = None
             if update.rowcount:
                 # Each successful request has a distinct fact. CAS prevents awarding a second fact.
-                nonce = json.dumps([offer, request], ensure_ascii=False, separators=(",", ":"))
-                score = Score(player, nonce, BONUS, "bonus")
+                score = bonus_score(player, offer, request)
                 self._insert(score)
             status = "OK" if score else "CAS_MISMATCH"
             self.db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
@@ -102,6 +107,36 @@ class Store:
             if len(missing) == limit:
                 break
         return tuple(missing)
+
+    def bonus_events(self):
+        rows = self.db.execute(
+            "SELECT player, nonce, points, kind FROM events WHERE kind='bonus' ORDER BY id"
+        )
+        return tuple(Score(*row) for row in rows)
+
+    def rebuild_bonus(self):
+        rows = self.db.execute(
+            "SELECT player, nonce FROM events WHERE kind='bonus' ORDER BY id"
+        ).fetchall()
+        counts = {}
+        entries = []
+        for player, nonce in rows:
+            offer, request = json.loads(nonce)
+            key = (player, offer)
+            counts[key] = counts.get(key, 0) + 1
+            entries.append((player, offer, request))
+        with self.db:
+            for player, offer, request in entries:
+                count = counts[(player, offer)]
+                self.db.execute("INSERT OR IGNORE INTO bonus VALUES (?, ?, 0)", (player, offer))
+                self.db.execute(
+                    "UPDATE bonus SET version=MAX(version, ?) WHERE player=? AND offer=?",
+                    (count, player, offer),
+                )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, 0, 'OK', ?)",
+                    (request, player, offer, count),
+                )
 
     def top(self):
         return list(self.db.execute("""

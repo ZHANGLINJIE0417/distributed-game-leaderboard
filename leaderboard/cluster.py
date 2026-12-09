@@ -25,6 +25,8 @@ class Replica:
         self.store = None
         self.cache = None
         self.generation = 0
+        self.cas_ready = True
+        self.bonus_synced = set()
         self.start()
 
     @property
@@ -33,11 +35,25 @@ class Replica:
 
     def start(self):
         assert not self.alive
+        fresh = not self.path.exists()
+        recovering = (self.name == HOME and self.generation > 0
+                      and fresh and self.cluster.bonus_recovery)
         self.store = Store(self.path)
         self.cache = None
+        self.cas_ready = not recovering
+        self.bonus_synced = set()
         self.generation += 1
-        self.sim.record("start", node=self.name, events=len(self.store.ids()), cache="empty")
+        self.sim.record("start", node=self.name, events=len(self.store.ids()),
+                        cache="empty", cas_ready=self.cas_ready)
         self.sim.later(100, self.repair, self.generation)
+        if recovering:
+            self.sim.record("bonus_sync_start", node=self.name)
+            self.request_bonus_sync()
+
+    def request_bonus_sync(self):
+        for peer in BASE:
+            if peer != self.name and peer not in self.bonus_synced:
+                self.sim.send(self.name, peer, "bonus_sync")
 
     def crash(self):
         self.store.close()
@@ -83,6 +99,8 @@ class Replica:
     def repair(self, generation):
         if not self.alive or generation != self.generation:
             return
+        if not self.cas_ready:
+            self.request_bonus_sync()
         if self.cluster.repair_enabled:
             peers = [node for node in self.cluster.nodes.values()
                      if node.name != self.name and node.serving]
@@ -106,10 +124,24 @@ class Replica:
             missing = self.store.missing(data["known"], data["limit"])
             if missing:
                 self.sim.send(self.name, message.source, "backfill", events=missing)
+        elif message.kind == "bonus_sync":
+            self.sim.send(self.name, message.source, "bonus_sync_reply",
+                          events=self.store.bonus_events())
+        elif message.kind == "bonus_sync_reply":
+            if self.cas_ready:
+                return
+            self.persist(message.data["events"], message.source, transport="bonus_sync")
+            self.bonus_synced.add(message.source)
+            if self.bonus_synced >= set(BASE) - {self.name}:
+                self.store.rebuild_bonus()
+                self.cache = None
+                self.cas_ready = True
+                self.sim.record("cas_ready", node=self.name,
+                                bonus_events=len(self.store.bonus_events()))
         elif message.kind == "cas":
-            result = self.cas(*message.data["args"])
-            self.sim.send(self.name, message.source, "cas_reply",
-                          result=result, reply=message.data["reply"])
+            self.cas(*message.data["args"], done=lambda result: self.sim.send(
+                self.name, message.source, "cas_reply",
+                result=result, reply=message.data["reply"]))
         elif message.kind == "cas_reply":
             message.data["reply"](message.data["result"])
         elif message.kind == "write_ack":
@@ -120,22 +152,32 @@ class Replica:
         elif message.kind == "read_reply":
             message.data["accept"](message.source, message.data["snapshot"])
 
-    def cas(self, player, offer, expected, request):
+    def cas(self, player, offer, expected, request, done):
         assert self.name == HOME
+        if not self.cas_ready:
+            self.sim.record("cas_not_ready", node=self.name, request=request)
+            done({"status": "NOT_READY"})
+            return
         result, score = self.store.claim(player, offer, expected, request,
                                          compare_version=self.cluster.compare_bonus_version)
         self.sim.record("cas_decision", node=self.name, request=request, **result)
-        if score:
+        if score is None:
+            done(result)
+            return
+        if not result["replayed"]:
             self.cache = None
             self.sim.record("bonus_persist", node=self.name, id=score.event_id, player=player,
                             points=score.points, lane=score.lane)
-            self.fanout([score])
-        return result
+        acknowledge = self.cluster.collect_quorum(
+            self, "bonus_write", request, self.cluster.bonus_quorum,
+            lambda _: done(result), id=score.event_id)
+        acknowledge(self.name, None)
+        self.fanout([score], acknowledge)
 
 
 class Cluster:
     def __init__(self, directory, *, repair=True, write_quorum=1, read_quorum=None,
-                 compare_bonus_version=True):
+                 compare_bonus_version=True, bonus_recovery=True):
         read_quorum = write_quorum if read_quorum is None else read_quorum
         for threshold in (write_quorum, read_quorum):
             if type(threshold) is not int or not 1 <= threshold <= len(BASE):
@@ -147,6 +189,8 @@ class Cluster:
         self.write_quorum = write_quorum
         self.read_quorum = read_quorum
         self.compare_bonus_version = compare_bonus_version
+        self.bonus_recovery = bonus_recovery
+        self.bonus_quorum = 2
         for name in BASE:
             self.nodes[name] = Replica(self, name)
 
@@ -263,7 +307,7 @@ class Cluster:
         def operation(node, reply):
             args = (player, offer, expected, request)
             if node.name == HOME:
-                reply(node.cas(*args))
+                node.cas(*args, done=reply)
             else:
                 self.sim.send(node.name, HOME, "cas", args=args, reply=reply)
 
