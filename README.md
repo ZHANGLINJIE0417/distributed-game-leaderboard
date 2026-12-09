@@ -1,19 +1,19 @@
-# 游戏排行榜的异步复制与故障恢复
+# 分布式游戏排行榜
 
-华南师范大学《并行与分布式计算》课程项目（场景 3：游戏排行榜）。普通比赛积分支持异步复制和可配置的读写门槛，一次性奖励由 R1 执行单次领奖 CAS（比较并交换）并保证至少两副本落盘后才返回成功。
+给玩家加完分，为什么换台服务器看，榜首还是刚才那个人？我们做了一个可以动手试的排行榜。你可以给玩家加分、切换副本看排名，也可以把副本之间的网络断开，再一步步看积分怎么补回来。
 
 公开仓库：[https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard](https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard)
 
 ## 网页演示
 
-- [直接打开在线演示](https://leaderboard-lab-group9.astutebuddy6.chatgpt.site)，可查看五人排行榜、提交积分、推进副本同步，以及逐步运行写 1／写 2 的分区和丢盘实验。
-- [下载本地网页版 ZIP](https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard/raw/refs/heads/main/downloads/leaderboard-web.zip)。解压整个压缩包，Windows 双击 `START-WINDOWS.cmd`，或在解压目录运行 `py -3 -B serve.py --open`。macOS／Linux 用 `python3 -B serve.py --open`。需要 Python 3.9 或更新版本，页面由本机启动，无额外 Python 依赖。也可用 GitHub 的 **Code → Download ZIP** 直接下载整个仓库，启动方法相同。
+- [在线打开](https://leaderboard-lab-group9.astutebuddy6.chatgpt.site)，直接试五人排行榜、加分和副本同步，也可以一步步跑分区和丢盘的对照。
+- [下载本地网页版 ZIP](https://github.com/ZHANGLINJIE0417/distributed-game-leaderboard/raw/refs/heads/main/downloads/leaderboard-web.zip)。解压后，Windows 双击 `START-WINDOWS.cmd`，也可以在解压目录运行 `py -3 -B serve.py --open`。macOS 或 Linux 运行 `python3 -B serve.py --open`。需要 Python 3.9 或更新版本，装好 Python 就能跑。也可以用 GitHub 的 **Code → Download ZIP** 下载整个仓库，启动方式一样。
 
-录屏时先在「多人排行榜」给 Wang 加 60 分，切换副本观察旧榜，再推进同步。随后在「分区与丢盘」先说预测，再点击各阶段按钮，比较 55／65 分。可在「查看轨迹」保存 JSONL。完整步骤见 [网页演示说明](网页演示说明.md)。
+第一次打开，可以先在「多人排行榜」给 Wang 加 60 分，切到另一个副本看旧榜，然后点同步。再试「分区与丢盘」里的写 1 和写 2，看看为什么恢复后一个是 55 分，另一个是 65 分。「查看轨迹」可以保存每一步的记录。[完整操作步骤](网页演示说明.md)
 
-## 这个项目做什么
+## 积分是怎么同步的
 
-这是一个面向**场景 3（游戏排行榜）**的分布式存储模拟程序：针对写入量大、允许短时间读到旧排名、热门玩家容易形成热点的特点，重点实现并验证**最终一致性、异步复制、热点分片**以及单次领奖的线性条件更新。程序在单进程内用独立 SQLite 文件模拟 3 台常驻副本（`R1`、`R2`、`R3`）和 1 台待迁移节点（`R4`），通过可控故障注入验证在宕机、断网、乱序、丢盘和时钟回拨下排行榜依然收敛到正确结果。
+三个常驻副本各有自己的 SQLite 文件，另有一台 R4 用来演示迁移。普通积分先写入一个副本，再异步发给其他副本。同一条积分到了几次都只算一次。热门玩家的请求会分散到不同的首写入口。一次性领奖统一交给 R1 做版本检查，至少两份落盘后才返回成功。
 
 ```mermaid
 flowchart LR
@@ -25,15 +25,15 @@ flowchart LR
     ReadClient["客户端读排行榜"] -->|"R=1 读本地 / R=2 合并两份快照"| ReadNodes["R1/R2/R3"]
 ```
 
-## 运行与复现
+## 在终端跑一遍
 
-需要 Python 3.9 或以上，使用标准库，无额外依赖。在仓库根目录执行：
+用 Python 3.9 或更新版本，在仓库根目录运行下面这条命令。
 
 ```bash
 python3 -B -m leaderboard.demo all --trace-dir traces
 ```
 
-Windows 可将 `python3` 替换成 `py -3`。每个场景都使用独立的临时数据库。终端先打印预测，再注入故障、检查断言并输出实测。断言失败时程序退出码非零。加 `--pause` 可在预测之后停下来讨论，再按回车执行。
+Windows 把 `python3` 换成 `py -3` 就行。每个场景都有自己的临时数据库。终端会先显示预期结果，再模拟故障、打印实际结果，有断言失败时会返回非零退出码。想先猜猜结果，可以加 `--pause`，看完预测再按回车。
 
 `evidence/run.txt` 保存默认全量运行的终端输出，包含 20 项通过结果。`evidence/board.txt` 保存多人排行榜演示的终端输出。`traces/` 被 `.gitignore` 忽略，仓库不随代码附带这些 JSONL 文件。运行上方命令后，本地每个场景会生成一个 JSONL。
 
@@ -45,15 +45,15 @@ Windows 可将 `python3` 替换成 `py -3`。每个场景都使用独立的临�
 python3 -B -m leaderboard.board
 ```
 
-加上 `--pause` 可以在每个阶段停下来按回车继续，方便现场讲解：
+加上 `--pause` 可以在每个阶段停下来按回车继续，可以慢慢看三个场景。
 
 - **异步复制与旧排名**：R1 刚写完加分时，故意延迟发往 R2 的同步消息，能看到 R2 短时间读到旧排名，同步完成后三台一致。
 - **网络分区与恢复**：把 R1 和 R2/R3 隔开后两边各自记分，此时两边看到的排行榜不同；网络恢复后自动合并为同一份榜单。
 - **热点玩家分流**：让热门玩家连续提交多条积分，写入请求按分片分散到多台服务器接收，最终三台总分完全一致。
 
-## 老师要求的 9 个 topic 对照
+## 可以试哪些故障
 
-| 课程必考 topic | 对应实验 | 结果摘要 |
+| 故障场景 | 对应命令参数 | 会看到什么 |
 | --- | --- | --- |
 | 一个副本突然宕机 | `crash` | R3 宕机时 R1/R2 正常读写，R3 重启后通过摘要补齐到 25 分 |
 | 网络双向分区 + 消息重复三次 | `partition` | 两侧各自记分 20、35，区内重复三发只计一次，跨区 CAS 超时，恢复后合并为 55 |
@@ -65,7 +65,7 @@ python3 -B -m leaderboard.board
 | 系统时间突然倒退一分钟 | `clock` / `clock-lww` | 不依赖墙钟，回拨 60 秒仍得 40 分；反例 `clock-lww` 证明若按墙钟 LWW 会丢掉 +25 分 |
 | 磁盘写成功，但响应在途中丢失 | `lost` | R1 已落盘但响应丢失，客户端超时后用原事件改投 R2 触发幂等去重，仍为 30 分 |
 
-拓展对比实验：`cas-no-version`（去掉版本比较的反例）、`cas-disk-loss` 与 `cas-disk-loss-unsafe`（R1 丢盘后的恢复门与反例）、`quorum-w1` 与 `quorum-w2`（读写交集与丢盘对比）、`quorum-ack-loss`（远端已落盘但确认丢失的超时与重试）。
+另外还可以对比 `cas-no-version`（去掉版本比较的反例）、`cas-disk-loss` 与 `cas-disk-loss-unsafe`（R1 丢盘后的恢复门与反例）、`quorum-w1` 与 `quorum-w2`（读写交集与丢盘对比）、`quorum-ack-loss`（远端已落盘但确认丢失的超时与重试）。
 
 ## 如何阅读 trace
 
@@ -139,9 +139,9 @@ python3 -B -m leaderboard.demo quorum-ack-loss --trace-dir traces
 
 `lost` 的 happens-before 关系可沿两条链追踪。第一条是客户端首次发送 → R1 收到 → 落盘 → 响应被丢弃。第二条是客户端首次发送 → 等待超时 → 重试。客户端没有收到首次响应，因此超时无法通过这条响应确认服务端状态。
 
-## 设计取舍与已知局限
+## 这个模拟的边界
 
-- **单进程离散事件模拟而非 Docker**：课程允许使用模拟器或容器。选择单进程离散事件调度器是为了让网络分区、10 秒乱序、丢包和时钟倒退具备 100% 确定性与可逐行复现的 `seq` 轨迹；代价比不上真实网络栈，例如消息对象在内存中直接携带 Python 回调函数（`reply`/`accept`）作为模拟简化。
+- **网络由调度器模拟**。断网、消息延迟和时钟倒退都在同一个 Python 进程里按预定顺序发生，所以可以沿 `seq` 复现每一步。消息在内存里传递，也可以直接携带 `reply` 和 `accept` 回调。这个模型没有测真实网络的吞吐量和延迟。
 - **SQLite 持久化与收敛条件**：每台副本使用独立 SQLite 文件并开启 `PRAGMA synchronous = FULL` 保证本地提交真实落盘。模型最终收敛的前提是未同步事件至少在一台存活节点中保留，且网络最终恢复连通。
 - **摘要补齐开销**：副本每 100 ms 交换完整事件 ID 集合（$O(N)$ 随总事件数线性增长），真实生产系统需配合时间窗口或 Merkle 树缩小对比范围。
 - **单主 CAS 局限**：奖励 CAS 固定由 R1 串行处理且无自动切主（生产系统应使用 Raft 等共识协议复制状态机），R1 宕机期间无法领奖；丢盘后依赖 R2、R3 同时在线完成恢复。
